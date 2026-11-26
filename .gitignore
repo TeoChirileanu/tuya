@@ -3,6 +3,7 @@ tinytuya.json
 devices.json
 snapshot.json
 tuya-raw.json
+parola_centrala.txt
 
 # --- date măsurate + jurnale (locale) ---
 data/

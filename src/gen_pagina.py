@@ -212,6 +212,10 @@ NAV = """<div class="pager" id="{id}-nav">
 </div>"""
 
 
+CENTRALA_LINK = ('<p class="note"><a href="centrala/">Centrala electrică și scăderea '
+                 'tensiunii →</a> (cu parolă)</p>')
+
+
 def js_data(name, rows):
     """`const NAME = [...]` sigur de pus într-un <script>."""
     return (f"const {name} = "
@@ -402,7 +406,7 @@ def build_site_page(key, rows):
 <main>
 <h1>{cfg["title"]}</h1>
 <p class="sub">{cfg["sub"]}</p>
-
+{CENTRALA_LINK if key == "chiril" else ""}
 <div class="tiles">
   <div class="tile"><div class="v bad">{fnum(vmin[0])} V</div>
     <div class="l">minim înregistrat — faza {vmin[1]}, {vmin[2]:%d.%m %H:%M}</div></div>

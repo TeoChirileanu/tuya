@@ -1,0 +1,314 @@
+"""Pagina docs/chiril/centrala/ — corelare tensiune (contor) cu centrala electrică.
+
+Date: data/cloud/contor.json + data/cloud/centrala.json (din istoric_cloud.py).
+Conținutul (grafice + tabel) e criptat AES-GCM cu cheie PBKDF2 din parolă
+(config/parola_centrala.txt, gitignored) și decriptat în browser (WebCrypto).
+
+    python src/istoric_cloud.py 1 && python src/gen_centrala.py
+"""
+import base64
+import bisect
+import html
+import json
+import os
+from datetime import datetime
+
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
+
+import gen_pagina as g
+
+CLOUD = os.path.join(g.ROOT, "data", "cloud")
+OUT = os.path.join(g.DOCS, "chiril", "centrala", "index.html")
+ITER = 250_000
+LOAD_KW = 8.0          # peste asta: casa trage din plin (centrala încălzește)
+PH = ("L1", "L2", "L3")
+COL = {"L1": "var(--s1)", "L2": "var(--s2)", "L3": "var(--s3)", "T": "var(--crit)"}
+
+
+def dec_phase(s):
+    b = base64.b64decode(s)
+    return (int.from_bytes(b[0:2], "big") / 10, int.from_bytes(b[2:5], "big") / 1000,
+            int.from_bytes(b[5:8], "big"))
+
+
+def samples():
+    """Citiri contor: fazele raportate la câteva secunde distanță -> un rând."""
+    ev = json.load(open(os.path.join(CLOUD, "contor.json")))
+    out, cur = [], None
+    for t, code, val in ev:
+        if cur is None or t - cur["t"] > 60_000 or code in cur:
+            cur = {"t": t}
+            out.append(cur)
+        cur[code] = dec_phase(val)
+    return [s for s in out if all(k in s for k in ("phase_a", "phase_b", "phase_c"))]
+
+
+def step(ev, code, conv):
+    pts = [(t, conv(v)) for t, c, v in ev if c == code]
+    times = [p[0] for p in pts]
+
+    def at(t):
+        i = bisect.bisect_right(times, t) - 1
+        return pts[i][1] if i >= 0 else None
+    return pts, at
+
+
+def fit(xs, ys):
+    n = len(xs)
+    if n < 3:
+        return None
+    mx, my = sum(xs) / n, sum(ys) / n
+    sxx = sum((x - mx) ** 2 for x in xs)
+    if not sxx:
+        return None
+    b = sum((x - mx) * (y - my) for x, y in zip(xs, ys)) / sxx
+    return my - b * mx, b
+
+
+def ticks_time(t0, t1, width):
+    span_h = (t1 - t0) / 3600_000
+    stepn = next(s for s in (1, 2, 3, 6, 12, 24, 48, 96, 168) if span_h / s <= 10)
+    st = stepn * 3600_000
+    first = (t0 // st + 1) * st
+    return [(t, datetime.fromtimestamp(t / 1000)) for t in range(int(first), int(t1), st)], stepn
+
+
+def build():
+    S = samples()
+    cev = json.load(open(os.path.join(CLOUD, "centrala.json")))
+    t_start = max(S[0]["t"], cev[0][0])
+    S = [s for s in S if s["t"] >= t_start]
+    sw_pts, sw_at = step(cev, "switch", lambda v: v == "true")
+    tc_pts, tc_at = step(cev, "temp_current", int)
+    _, mode_at = step(cev, "mode", str)
+
+    rows = []
+    for s in S:
+        ph = [s["phase_a"], s["phase_b"], s["phase_c"]]
+        kw = sum(p[2] for p in ph) / 1000
+        rows.append({"t": s["t"], "V": [p[0] for p in ph], "A": [p[1] for p in ph],
+                     "kw": kw, "on": sw_at(s["t"]), "T": tc_at(s["t"]),
+                     "mode": mode_at(s["t"])})
+    t0, t1 = rows[0]["t"], rows[-1]["t"]
+
+    # ---- statistici ----
+    heavy = [r for r in rows if r["on"] and r["kw"] >= LOAD_KW]
+    idle = [r for r in rows if r["kw"] < 3]
+    def mean(v): return sum(v) / len(v) if v else float("nan")
+    vmin_h = min(((min(r["V"][:2]), r) for r in heavy), key=lambda x: x[0], default=None)
+    l3max = max(((r["V"][2], r) for r in rows), key=lambda x: x[0])
+    fits = {p: fit([r["kw"] for r in rows], [r["V"][i] for r in rows]) for i, p in enumerate(PH)}
+
+    # ---- grafic 1: tensiuni + putere + centrala, axă comună ----
+    W, ML, MR = 920, 52, 70
+    def x(t): return ML + (t - t0) / max(1, t1 - t0) * (W - ML - MR)
+    svg = [f'<svg viewBox="0 0 {W} 560" width="100%" role="img" '
+           'aria-label="Tensiuni pe faze, putere totală și centrala">']
+    # benzi centrala pornită
+    on_iv, cur = [], None
+    for t, v in sw_pts + [(t1, None)]:
+        if v and cur is None:
+            cur = max(t, t0)
+        elif not v and cur is not None:
+            if t > t0:
+                on_iv.append((cur, min(t, t1)))
+            cur = None
+    for a, b in on_iv:
+        svg.append(f'<rect x="{x(a):.1f}" y="10" width="{max(1, x(b) - x(a)):.1f}" height="510" '
+                   'fill="var(--s2)" opacity="0.07"/>')
+    # panou V: y 10..290, 130..280 V
+    def yv(v): return 10 + (280 - min(max(v, 130), 280)) / 150 * 280
+    for v in range(140, 281, 20):
+        svg.append(f'<line x1="{ML}" x2="{W - MR}" y1="{yv(v):.1f}" y2="{yv(v):.1f}" stroke="var(--grid)"/>'
+                   f'<text class="tick" x="{ML - 6}" y="{yv(v) + 4:.1f}" text-anchor="end">{v}</text>')
+    svg.append(f'<rect x="{ML}" y="{yv(253):.1f}" width="{W - ML - MR}" height="{yv(207) - yv(253):.1f}" fill="var(--band)"/>')
+    for v, dash, lab in ((253, "", "253 V"), (207, "", "207 V"), (195.5, ' stroke-dasharray="5 4"', "195,5 V")):
+        svg.append(f'<line x1="{ML}" x2="{W - MR}" y1="{yv(v):.1f}" y2="{yv(v):.1f}" stroke="var(--crit)"{dash} opacity="0.6"/>'
+                   f'<text class="lim" x="{W - MR + 4}" y="{yv(v) + 4:.1f}">{lab}</text>')
+    for i, p in enumerate(PH):
+        pts = " ".join(f"{x(r['t']):.1f},{yv(r['V'][i]):.1f}" for r in rows)
+        svg.append(f'<polyline points="{pts}" fill="none" stroke="{COL[p]}" stroke-width="1.6"/>')
+    # panou kW + temp: y 320..520
+    def yk(k): return 520 - min(k, 20) / 20 * 200
+    def yt(c): return 520 - min(max(c, 0), 100) / 100 * 200
+    for k in range(0, 21, 5):
+        svg.append(f'<line x1="{ML}" x2="{W - MR}" y1="{yk(k):.1f}" y2="{yk(k):.1f}" stroke="var(--grid)"/>'
+                   f'<text class="tick" x="{ML - 6}" y="{yk(k) + 4:.1f}" text-anchor="end">{k}</text>'
+                   f'<text class="tick" x="{W - MR + 4}" y="{yk(k) + 4:.1f}">{k * 5}°</text>')
+    area = (f"{x(t0):.1f},{yk(0):.1f} " + " ".join(f"{x(r['t']):.1f},{yk(r['kw']):.1f}" for r in rows)
+            + f" {x(t1):.1f},{yk(0):.1f}")
+    svg.append(f'<polygon points="{area}" fill="var(--s1)" opacity="0.25" stroke="var(--s1)"/>')
+    tpts = " ".join(f"{x(t):.1f},{yt(c):.1f}" for t, c in tc_pts if t0 <= t <= t1)
+    svg.append(f'<polyline points="{tpts}" fill="none" stroke="{COL["T"]}" stroke-width="1.2"/>')
+    svg.append(f'<text class="tick" x="{ML}" y="314">putere totală casă [kW] (albastru) · '
+               'temperatură apă centrală [°C] (roșu) · fundal portocaliu = centrala pornită</text>')
+    ticks, stepn = ticks_time(t0, t1, W)
+    fmt = "%H:%M" if stepn < 24 else "%d.%m"
+    for t, d in ticks:
+        lab = d.strftime("%d.%m %H:%M") if d.hour == 0 or stepn >= 24 else d.strftime(fmt)
+        svg.append(f'<line x1="{x(t):.1f}" x2="{x(t):.1f}" y1="520" y2="525" stroke="var(--axis)"/>'
+                   f'<text class="tick" x="{x(t):.1f}" y="540" text-anchor="middle">{lab}</text>')
+    for i, p in enumerate(PH):
+        svg.append(f'<text class="dlab" x="{ML + 10 + i * 46}" y="28" fill="{COL[p]}">{p}</text>')
+    svg.append("</svg>")
+
+    # ---- grafic 2: V în funcție de putere (dispersie + dreaptă) ----
+    SW, SH, sl, sb = 920, 360, 52, 40
+    def sx(k): return sl + min(k, 20) / 20 * (SW - sl - 120)
+    def sy(v): return 10 + (280 - min(max(v, 130), 280)) / 150 * (SH - 10 - sb)
+    sc = [f'<svg viewBox="0 0 {SW} {SH}" width="100%" role="img" aria-label="Tensiune vs putere">']
+    for v in range(140, 281, 20):
+        sc.append(f'<line x1="{sl}" x2="{SW - 120}" y1="{sy(v):.1f}" y2="{sy(v):.1f}" stroke="var(--grid)"/>'
+                  f'<text class="tick" x="{sl - 6}" y="{sy(v) + 4:.1f}" text-anchor="end">{v}</text>')
+    for k in range(0, 21, 2):
+        sc.append(f'<text class="tick" x="{sx(k):.1f}" y="{SH - sb + 16}" text-anchor="middle">{k}</text>')
+    sc.append(f'<text class="tick" x="{(SW - 120) / 2:.0f}" y="{SH - 4}" text-anchor="middle">putere totală casă [kW]</text>')
+    sc.append(f'<line x1="{sl}" x2="{SW - 120}" y1="{sy(195.5):.1f}" y2="{sy(195.5):.1f}" stroke="var(--crit)" stroke-dasharray="5 4"/>')
+    sc.append(f'<line x1="{sl}" x2="{SW - 120}" y1="{sy(253):.1f}" y2="{sy(253):.1f}" stroke="var(--crit)" opacity="0.6"/>')
+    for i, p in enumerate(PH):
+        for r in rows:
+            sc.append(f'<circle cx="{sx(r["kw"]):.1f}" cy="{sy(r["V"][i]):.1f}" r="2.5" fill="{COL[p]}" opacity="0.55"/>')
+    used = []
+    for i, p in enumerate(PH):
+        f = fits[p]
+        if f:
+            a, b = f
+            y20 = a + b * 18
+            ly = sy(y20) + 4
+            while any(abs(ly - u) < 14 for u in used):   # etichete fără suprapunere
+                ly += 14
+            used.append(ly)
+            sc.append(f'<line x1="{sx(0):.1f}" y1="{sy(a):.1f}" x2="{sx(18):.1f}" y2="{sy(y20):.1f}" '
+                      f'stroke="{COL[p]}" stroke-width="2"/>'
+                      f'<text class="dlab" x="{SW - 114}" y="{ly:.1f}" fill="{COL[p]}">'
+                      f'{p}: {b:+.1f} V/kW</text>')
+    sc.append("</svg>")
+
+    # ---- tabel ----
+    def f1(v): return g.fnum(v, 1)
+    def vtd(v):
+        return f"<td class='bad'>{f1(v)}</td>" if not (g.V_LO <= v <= g.V_HI) else f"<td>{f1(v)}</td>"
+    trs = []
+    for r in reversed(rows):
+        d = datetime.fromtimestamp(r["t"] / 1000)
+        trs.append(f"<tr><td>{d:%d.%m.%Y %H:%M}</td>{''.join(vtd(v) for v in r['V'])}"
+                   f"<td>{' / '.join(g.fnum(a, 1) for a in r['A'])}</td><td>{f1(r['kw'])}</td>"
+                   f"<td>{'pornită' if r['on'] else 'oprită'}{' · ' + html.escape(r['mode']) if r['mode'] else ''}</td>"
+                   f"<td>{r['T'] if r['T'] is not None else ''}</td></tr>")
+
+    def dt(t): return datetime.fromtimestamp(t / 1000)
+    tiles = f"""<div class="tiles">
+  <div class="tile"><div class="v bad">{f1(mean([min(r['V'][:2]) for r in heavy]))} V</div>
+    <div class="l">tensiune medie L1/L2 cu centrala pornită și casa ≥ {LOAD_KW:.0f} kW ({len(heavy)} citiri)</div></div>
+  <div class="tile"><div class="v">{f1(mean([min(r['V'][:2]) for r in idle]))} V</div>
+    <div class="l">tensiune medie L1/L2 cu consum &lt; 3 kW ({len(idle)} citiri)</div></div>
+  <div class="tile"><div class="v bad">{f1(vmin_h[0]) if vmin_h else '–'} V</div>
+    <div class="l">minim L1/L2 sub sarcină{f" — {dt(vmin_h[1]['t']):%d.%m %H:%M}, {f1(vmin_h[1]['kw'])} kW" if vmin_h else ''}</div></div>
+  <div class="tile"><div class="v{' bad' if l3max[0] > g.V_HI else ''}">{f1(l3max[0])} V</div>
+    <div class="l">maxim L3 — {dt(l3max[1]['t']):%d.%m %H:%M}, casa {f1(l3max[1]['kw'])} kW</div></div>
+</div>"""
+
+    body = f"""{tiles}
+<div class="card">
+<h2 style="font-size:18px;margin:0 0 10px">Tensiuni, consum și centrala în timp</h2>
+{''.join(svg)}
+<p class="note">Sus: tensiunile pe faze (banda verde = 207–253 V, linia punctată = 195,5 V
+minim absolut). Jos: puterea totală trasă de casă (contor) și temperatura apei din
+centrală. Fundalul portocaliu marchează perioadele cu centrala pornită.</p>
+</div>
+<div class="card">
+<h2 style="font-size:18px;margin:0 0 10px">Tensiunea în funcție de consum</h2>
+{''.join(sc)}
+<p class="note">Fiecare punct = o citire a contorului (fazele separat). Dreapta = regresie
+liniară; panta arată câți volți pierde faza pentru fiecare kW consumat. O rețea în
+regulă are pante mici (sub ~1 V/kW); pante mari pe L1/L2 împreună cu creșterea L3
+indică impedanță mare a rețelei / a nulului.</p>
+</div>
+<div class="card">
+<h2 style="font-size:18px;margin:0 0 10px">Citiri (cele mai recente primele)</h2>
+<table><thead><tr><th>Data / ora</th><th>L1 [V]</th><th>L2 [V]</th><th>L3 [V]</th>
+<th>Curenți [A]</th><th>Casă [kW]</th><th>Centrala</th><th>Apă [°C]</th></tr></thead>
+<tbody>{''.join(trs)}</tbody></table>
+</div>"""
+    sub = (f"Contor trifazat + centrala electrică, {dt(t0):%d.%m.%Y %H:%M} – {dt(t1):%d.%m.%Y %H:%M} "
+           f"· {len(rows)} citiri · date din Tuya Cloud")
+    return body, sub
+
+
+def encrypt(text, password):
+    salt, iv = os.urandom(16), os.urandom(12)
+    key = PBKDF2HMAC(algorithm=hashes.SHA256(), length=32, salt=salt, iterations=ITER).derive(password.encode())
+    ct = AESGCM(key).encrypt(iv, text.encode(), None)
+    b64 = lambda b: base64.b64encode(b).decode()  # noqa: E731
+    return {"salt": b64(salt), "iv": b64(iv), "ct": b64(ct), "iter": ITER}
+
+
+UNLOCK_JS = """
+(function () {
+  var P = PAYLOAD, f = document.getElementById('lock'), msg = document.getElementById('msg');
+  function u8(s) { return Uint8Array.from(atob(s), function (c) { return c.charCodeAt(0); }); }
+  async function open(pw) {
+    var k = await crypto.subtle.importKey('raw', new TextEncoder().encode(pw), 'PBKDF2', false, ['deriveKey']);
+    var key = await crypto.subtle.deriveKey({ name: 'PBKDF2', salt: u8(P.salt), iterations: P.iter, hash: 'SHA-256' },
+      k, { name: 'AES-GCM', length: 256 }, false, ['decrypt']);
+    var pt = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: u8(P.iv) }, key, u8(P.ct));
+    document.getElementById('content').innerHTML = new TextDecoder().decode(pt);
+    f.style.display = 'none';
+    try { sessionStorage.setItem('pw-centrala', pw); } catch (e) {}
+  }
+  f.addEventListener('submit', function (e) {
+    e.preventDefault(); msg.textContent = 'se deschide…';
+    open(f.pw.value).catch(function () { msg.textContent = 'parolă greșită'; });
+  });
+  var s = null; try { s = sessionStorage.getItem('pw-centrala'); } catch (e) {}
+  if (s) open(s).catch(function () {});
+})();
+"""
+
+
+def main():
+    body, sub = build()
+    pw = open(os.path.join(g.ROOT, "config", "parola_centrala.txt"), encoding="utf-8").read().strip()
+    payload = json.dumps(encrypt(body, pw))
+    page = f"""<!doctype html>
+<html lang="ro">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>Chiril — centrala și tensiunea</title>
+<style>{g.CSS}
+#lock input {{ font: inherit; padding: 6px 10px; border-radius: 6px; border: 1px solid var(--ring);
+  background: var(--page); color: var(--ink); }}
+#lock button {{ font: inherit; padding: 6px 14px; border-radius: 6px; cursor: pointer;
+  border: 1px solid var(--ring); background: var(--s1); color: #fff; }}</style>
+</head>
+<body>
+<main>
+<p class="note"><a href="../">← Calitatea tensiunii — Chiril</a></p>
+<h1>Centrala electrică și scăderea tensiunii — Chiril</h1>
+<p class="sub">{sub}</p>
+<form id="lock" class="card">
+  <label>Parolă: <input type="password" name="pw" autofocus autocomplete="current-password"></label>
+  <button>Deschide</button> <span id="msg" class="note"></span>
+</form>
+<div id="content"></div>
+</main>
+<script>const PAYLOAD = {payload};
+{UNLOCK_JS}</script>
+</body>
+</html>
+"""
+    os.makedirs(os.path.dirname(OUT), exist_ok=True)
+    open(OUT, "w", encoding="utf-8", newline="\n").write(page)
+    print(OUT, len(page) // 1024, "KB")
+    # previzualizare necriptată pentru verificare locală (în afara docs/)
+    prev = os.path.join(CLOUD, "preview_centrala.html")
+    open(prev, "w", encoding="utf-8").write(page.replace('<div id="content"></div>',
+                                                         f'<div id="content">{body}</div>'))
+
+
+if __name__ == "__main__":
+    main()
