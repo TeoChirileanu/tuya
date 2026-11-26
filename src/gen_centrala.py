@@ -27,6 +27,7 @@ EL_KW = 8.5            # o rezistență a centralei, putere nominală la 230 V (
 EL_MIN = 5.0           # kW nominal pe fază peste care rezistența e considerată pornită
 # P1 = rezistența de pe L3, P2 = L2+L3, P3 = L1+L2+L3 (observat din contor)
 MODE_RO = {"eco": "eco", "comfortable": "confort"}
+RING = ' stroke="var(--crit)" stroke-width="1.5"'
 TR_OP = {0: 0, 1: 0.07, 2: 0.14, 3: 0.24}
 PH = ("L1", "L2", "L3")
 COL = {"L1": "var(--s1)", "L2": "var(--s2)", "L3": "var(--s3)", "T": "var(--crit)"}
@@ -102,7 +103,8 @@ def build():
         rows.append({"t": s["t"], "V": [p[0] for p in ph], "A": [p[1] for p in ph],
                      "kw": kw, "on": sw_at(s["t"]), "T": tc_at(s["t"]),
                      "mode": MODE_RO.get(mode_at(s["t"]), mode_at(s["t"])),
-                     "tr": sum(el), "ckw": ckw})
+                     "tr": sum(el), "ckw": ckw, "el": el,
+                     "P": [p[2] / 1000 for p in ph]})
     t0, t1 = rows[0]["t"], rows[-1]["t"]
 
     # ---- statistici ----
@@ -167,6 +169,51 @@ def build():
         svg.append(f'<text class="dlab" x="{ML + 10 + i * 46}" y="28" fill="{COL[p]}">{p}</text>')
     svg.append("</svg>")
 
+    # ---- grafice pe faze: V (stânga), A și kW (dreapta), rezistența centralei pe fundal ----
+    def phase_panel(i):
+        p, PHH, top, bot = PH[i], 250, 22, 222
+        def yv(v): return top + (280 - min(max(v, 130), 280)) / 150 * (bot - top)
+        def ya(a): return bot - min(a, 40) / 40 * (bot - top)        # 0..40 A
+        def yw(k): return bot - min(k, 10) / 10 * (bot - top)        # 0..10 kW
+        o = [f'<svg viewBox="0 0 {W} {PHH}" width="100%" role="img" aria-label="Faza {p}">']
+        for r, nx in zip(rows, rows[1:]):
+            if r["el"][i]:
+                o.append(f'<rect x="{x(r["t"]):.1f}" y="{top}" width="{max(1, x(nx["t"]) - x(r["t"])):.1f}" '
+                         f'height="{bot - top}" fill="var(--s2)" opacity="0.16"/>')
+        for v in range(140, 281, 20):
+            o.append(f'<line x1="{ML}" x2="{W - MR}" y1="{yv(v):.1f}" y2="{yv(v):.1f}" stroke="var(--grid)"/>'
+                     f'<text class="tick" x="{ML - 6}" y="{yv(v) + 4:.1f}" text-anchor="end">{v}</text>')
+        for k in range(0, 11, 2):
+            o.append(f'<text class="tick" x="{W - MR + 4}" y="{yw(k) + 4:.1f}">{k * 4}A {k}kW</text>')
+        for v, dash in ((253, ""), (207, ""), (195.5, ' stroke-dasharray="5 4"')):
+            o.append(f'<line x1="{ML}" x2="{W - MR}" y1="{yv(v):.1f}" y2="{yv(v):.1f}" '
+                     f'stroke="var(--crit)"{dash} opacity="0.5"/>')
+        area = (f"{x(t0):.1f},{bot} " + " ".join(f"{x(r['t']):.1f},{ya(r['A'][i]):.1f}" for r in rows)
+                + f" {x(t1):.1f},{bot}")
+        o.append(f'<polygon points="{area}" fill="var(--muted)" opacity="0.28"/>')
+        o.append('<polyline points="' + " ".join(f"{x(r['t']):.1f},{yw(r['P'][i]):.1f}" for r in rows)
+                 + '" fill="none" stroke="var(--ink2)" stroke-width="1.2" stroke-dasharray="4 3"/>')
+        o.append('<polyline points="' + " ".join(f"{x(r['t']):.1f},{yv(r['V'][i]):.1f}" for r in rows)
+                 + f'" fill="none" stroke="{COL[p]}" stroke-width="2"/>')
+        for r in rows:
+            d = datetime.fromtimestamp(r["t"] / 1000)
+            bad = not (g.V_LO <= r["V"][i] <= g.V_HI)
+            o.append(f'<circle cx="{x(r["t"]):.1f}" cy="{yv(r["V"][i]):.1f}" r="{3.2 if bad else 2.4}" '
+                     f'fill="{COL[p]}"{RING if bad else ""}>'
+                     f'<title>{p} {d:%d.%m %H:%M} · {f1(r["V"][i])} V · {f1(r["A"][i])} A · '
+                     f'{f1(r["P"][i])} kW · rezistență {"pornită" if r["el"][i] else "oprită"} · '
+                     f'P{r["tr"]} {r["mode"] or ""}</title></circle>')
+        for t, d in ticks:
+            lab = d.strftime("%d.%m %H:%M") if d.hour == 0 or stepn >= 24 else d.strftime(fmt)
+            o.append(f'<text class="tick" x="{x(t):.1f}" y="{bot + 18}" text-anchor="middle">{lab}</text>')
+        o.append(f'<text class="dlab" x="{ML}" y="14" fill="{COL[p]}">{p}</text>'
+                 f'<text class="tick" x="{ML + 28}" y="14">— tensiune [V] (linie colorată) · curent [A] '
+                 '(gri plin) · putere [kW] (gri punctat) · portocaliu = rezistența centralei pe '
+                 f'{p} pornită</text></svg>')
+        return "".join(o)
+    def f1(v): return g.fnum(v, 1)
+    panels = "".join(phase_panel(i) for i in range(3))
+
     # ---- grafic 2: V în funcție de putere (dispersie + dreaptă) ----
     SW, SH, sl, sb = 920, 360, 52, 40
     def sx(k): return sl + min(k, 20) / 20 * (SW - sl - 120)
@@ -200,14 +247,14 @@ def build():
     sc.append("</svg>")
 
     # ---- tabel ----
-    def f1(v): return g.fnum(v, 1)
     def vtd(v):
         return f"<td class='bad'>{f1(v)}</td>" if not (g.V_LO <= v <= g.V_HI) else f"<td>{f1(v)}</td>"
     trs = []
     for r in reversed(rows):
         d = datetime.fromtimestamp(r["t"] / 1000)
-        trs.append(f"<tr><td>{d:%d.%m.%Y %H:%M}</td>{''.join(vtd(v) for v in r['V'])}"
-                   f"<td>{' / '.join(g.fnum(a, 1) for a in r['A'])}</td><td>{f1(r['kw'])}</td>"
+        per = "".join(vtd(r["V"][i]) + f"<td>{f1(r['A'][i])}</td><td class='sep'>{f1(r['P'][i])}</td>"
+                      for i in range(3))
+        trs.append(f"<tr><td>{d:%d.%m.%Y %H:%M}</td>{per}<td>{f1(r['kw'])}</td>"
                    f"<td>{('P' + str(r['tr'])) if r['tr'] else ('oprită' if not r['on'] else '—')}</td>"
                    f"<td>{html.escape(r['mode'] or '')}</td><td>{f1(r['ckw']) if r['tr'] else ''}</td>"
                    f"<td>{r['T'] if r['T'] is not None else ''}</td></tr>")
@@ -224,7 +271,10 @@ def build():
                    + "".join(vtd(mean([r['V'][i] for r in rs])) for i in range(3))
                    + f"<td class='{'bad' if min(allv) < g.V_ABS_LO else ''}'>{f1(min(allv))}</td>"
                    f"<td class='{'bad' if max(allv) > g.V_HI else ''}'>{f1(max(allv))}</td>"
-                   f"<td>{f1(mean([r['kw'] for r in rs]))}</td>"
+                   + "".join(f"<td>{f1(mean([r['A'][i] for r in rs]))} A<br>"
+                             f"<span class='note'>{f1(mean([r['P'][i] for r in rs]))} kW</span></td>"
+                             for i in range(3))
+                   + f"<td>{f1(mean([r['kw'] for r in rs]))}</td>"
                    f"<td>{f1(mean([r['ckw'] for r in rs])) if tr else ''}</td>"
                    f"<td>{100 * sub / len(allv):.0f}%</td></tr>")
 
@@ -249,9 +299,17 @@ minim absolut). Jos: puterea totală trasă de casă (contor) și temperatura ap
 centrală. Fundalul portocaliu arată treapta centralei: P1 deschis, P2 mediu, P3 închis.</p>
 </div>
 <div class="card">
+<h2 style="font-size:18px;margin:0 0 10px">Pe fiecare fază: tensiune, curent, putere</h2>
+{panels}
+<p class="note">Când rezistența centralei de pe o fază pornește (fundal portocaliu),
+curentul pe faza aceea sare la ~25–37 A și tensiunea cade. Treci cu mouse-ul peste puncte
+pentru valorile exacte.</p>
+</div>
+<div class="card">
 <h2 style="font-size:18px;margin:0 0 10px">Pe trepte de putere și mod</h2>
 <table><thead><tr><th>Treaptă</th><th>Mod</th><th>Citiri</th><th>L1 medie</th><th>L2 medie</th>
-<th>L3 medie</th><th>Minim</th><th>Maxim</th><th>Casă [kW]</th><th>Centrală [kW]</th>
+<th>L3 medie</th><th>Minim</th><th>Maxim</th><th>L1 A / kW</th><th>L2 A / kW</th>
+<th>L3 A / kW</th><th>Casă [kW]</th><th>Centrală [kW]</th>
 <th>Valori &lt; 195,5 V</th></tr></thead>
 <tbody>{''.join(gtr)}</tbody></table>
 <p class="note">Treapta e dedusă din contor: fiecare rezistență a centralei (~{g.fnum(EL_KW)} kW la
@@ -270,8 +328,11 @@ indică impedanță mare a rețelei / a nulului.</p>
 </div>
 <div class="card">
 <h2 style="font-size:18px;margin:0 0 10px">Citiri (cele mai recente primele)</h2>
-<table><thead><tr><th>Data / ora</th><th>L1 [V]</th><th>L2 [V]</th><th>L3 [V]</th>
-<th>Curenți [A]</th><th>Casă [kW]</th><th>Treaptă</th><th>Mod</th><th>Centrală [kW]</th><th>Apă [°C]</th></tr></thead>
+<table class="ph"><thead>
+<tr><th></th><th colspan="3" style="color:var(--s1)">L1</th><th colspan="3" style="color:var(--s2)">L2</th>
+<th colspan="3" style="color:var(--s3)">L3</th><th colspan="5"></th></tr>
+<tr><th>Data / ora</th><th>V</th><th>A</th><th class="sep">kW</th><th>V</th><th>A</th><th class="sep">kW</th>
+<th>V</th><th>A</th><th class="sep">kW</th><th>Casă kW</th><th>Treaptă</th><th>Mod</th><th>Centrală kW</th><th>Apă °C</th></tr></thead>
 <tbody>{''.join(trs)}</tbody></table>
 </div>"""
     sub = (f"Contor trifazat + centrala electrică, {dt(t0):%d.%m.%Y %H:%M} – {dt(t1):%d.%m.%Y %H:%M} "
@@ -325,7 +386,10 @@ def main():
 #lock input {{ font: inherit; padding: 6px 10px; border-radius: 6px; border: 1px solid var(--ring);
   background: var(--page); color: var(--ink); }}
 #lock button {{ font: inherit; padding: 6px 14px; border-radius: 6px; cursor: pointer;
-  border: 1px solid var(--ring); background: var(--s1); color: #fff; }}</style>
+  border: 1px solid var(--ring); background: var(--s1); color: #fff; }}
+table.ph td, table.ph th {{ padding: 5px 6px; }}
+td {{ white-space: nowrap; }}
+.sep {{ border-right: 1px solid var(--axis); }}</style>
 </head>
 <body>
 <main>
