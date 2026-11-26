@@ -15,6 +15,7 @@ Utilizare:  python gen_pagina.py [chiril|martiniuc|all]   (implicit: all)
 
 import csv
 import glob
+import json
 import os
 import sys
 from datetime import datetime
@@ -102,6 +103,13 @@ th[data-s]::after { content: " ⇅"; color: var(--muted); font-size: 11px; }
 th[data-s][data-dir="asc"]::after { content: " ▲"; color: var(--ink); }
 th[data-s][data-dir="desc"]::after { content: " ▼"; color: var(--ink); }
 td.bad { color: var(--crit); font-weight: 700; }
+.pager { display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
+  margin: 10px 0 4px; font-variant-numeric: tabular-nums; }
+.pager button { font: inherit; padding: 2px 10px; border-radius: 6px; cursor: pointer;
+  border: 1px solid var(--ring); background: var(--page); color: var(--ink); }
+.pager button:disabled { opacity: 0.4; cursor: default; }
+.pager .info { padding: 0 6px; color: var(--ink2); }
+.pager label { margin-left: auto; }
 .note { color: var(--ink2); font-size: 13px; }
 a { color: var(--s1); }
 a.hub { display: block; text-decoration: none; color: var(--ink);
@@ -113,43 +121,103 @@ a.hub:hover { border-color: var(--s1); }
 
 JS = """
 (function () {
-  var reg = document.querySelector('#registru tbody');
-  document.getElementById('doarBad').addEventListener('change', function () {
-    var only = this.checked;
-    reg.querySelectorAll('tr').forEach(function (tr) {
-      tr.style.display = (!only || tr.dataset.bad === '1') ? '' : 'none';
-    });
-  });
-  // sortare pe orice tabel .sortable: direcție per coloană + săgeată vizibilă
-  document.querySelectorAll('table.sortable').forEach(function (tbl) {
+  // Tabelele sunt randate din JSON (DATA_REG / DATA_VIOL), câte o pagină:
+  // o pagină cu zeci de mii de <tr> se încărca foarte greu.
+  function fnum(v, d) { return v == null ? '' : v.toFixed(d).replace('.', ','); }
+  function bad(v) { return v != null && (v < 207 || v > 253); }
+  function vcell(v) {
+    return v == null ? '<td></td>'
+      : '<td' + (bad(v) ? ' class="bad"' : '') + '>' + fnum(v, 1) + '</td>';
+  }
+
+  // rows: listă de rânduri (array); col 0 = timestamp epoch (sortare implicită desc)
+  function paged(id, rows, rowHtml, keep) {
+    var tbl = document.getElementById(id);
     var tb = tbl.querySelector('tbody');
-    var heads = Array.from(tbl.querySelectorAll('thead th'));
-    heads.forEach(function (th, ci) {
-      if (!th.hasAttribute('data-s')) return;
+    var nav = document.getElementById(id + '-nav');
+    var heads = Array.from(tbl.querySelectorAll('thead th[data-k]'));
+    var st = { k: 0, dir: -1, page: 0, size: 50, only: false }, view = rows;
+
+    function apply() {
+      view = rows.filter(function (r) { return !st.only || keep(r); });
+      var k = st.k, d = st.dir;
+      view.sort(function (a, b) {
+        var x = a[k], y = b[k];
+        if (x == null) return 1;
+        if (y == null) return -1;
+        return (typeof x === 'string' ? x.localeCompare(y) : x - y) * d;
+      });
+      heads.forEach(function (h) {
+        if (+h.dataset.k === k) h.dataset.dir = d === 1 ? 'asc' : 'desc';
+        else delete h.dataset.dir;
+      });
+      st.page = 0;
+      draw();
+    }
+    function draw() {
+      var n = Math.max(1, Math.ceil(view.length / st.size));
+      st.page = Math.min(Math.max(st.page, 0), n - 1);
+      var s = st.page * st.size;
+      tb.innerHTML = view.slice(s, s + st.size).map(rowHtml).join('');
+      nav.querySelector('.info').textContent =
+        'pagina ' + (st.page + 1) + ' din ' + n + ' · ' + view.length + ' rânduri';
+      nav.querySelector('.first').disabled = nav.querySelector('.prev').disabled = st.page === 0;
+      nav.querySelector('.last').disabled = nav.querySelector('.next').disabled = st.page >= n - 1;
+    }
+    heads.forEach(function (th) {
       th.addEventListener('click', function () {
-        var dir = th.dataset.dir === 'asc' ? -1 : 1;
-        heads.forEach(function (h) { delete h.dataset.dir; });
-        th.dataset.dir = dir === 1 ? 'asc' : 'desc';
-        function key(tr) {
-          var c = tr.cells[ci];
-          if (c.dataset.v !== undefined) return parseFloat(c.dataset.v);
-          var t = c.textContent.trim().replace(',', '.');
-          var n = parseFloat(t);
-          return isNaN(n) ? t : n;
-        }
-        Array.from(tb.querySelectorAll('tr'))
-          .sort(function (a, b) {
-            var ka = key(a), kb = key(b);
-            if (typeof ka === 'string' || typeof kb === 'string')
-              return String(ka).localeCompare(String(kb)) * dir;
-            return (ka - kb) * dir;
-          })
-          .forEach(function (tr) { tb.appendChild(tr); });
+        var k = +th.dataset.k;
+        st.dir = st.k === k ? -st.dir : -1;   // prima apăsare: descrescător
+        st.k = k;
+        apply();
       });
     });
+    nav.querySelector('.first').onclick = function () { st.page = 0; draw(); };
+    nav.querySelector('.prev').onclick = function () { st.page--; draw(); };
+    nav.querySelector('.next').onclick = function () { st.page++; draw(); };
+    nav.querySelector('.last').onclick = function () { st.page = 1e9; draw(); };
+    nav.querySelector('select').onchange = function () { st.size = +this.value; st.page = 0; draw(); };
+    apply();
+    return { only: function (v) { st.only = v; apply(); } };
+  }
+
+  // DATA_VIOL: [ts, "dd.mm.yyyy HH:MM:SS", faza, V, A, W, încadrare]
+  paged('incalcari', DATA_VIOL, function (r) {
+    return '<tr><td>' + r[1] + '</td><td>' + r[2] + '</td><td class="bad">' +
+      fnum(r[3], 1) + ' V</td><td>' + fnum(r[4], 3) + ' A</td><td>' +
+      Math.round(r[5]) + ' W</td><td>' + r[6] + '</td></tr>';
+  });
+
+  // DATA_REG: [ts, "dd.mm.yyyy HH:MM:SS", V1, V2, V3, "A1 / A2 / A3", "W1 / W2 / W3", index]
+  var reg = paged('registru', DATA_REG, function (r) {
+    return '<tr><td>' + r[1] + '</td>' + vcell(r[2]) + vcell(r[3]) + vcell(r[4]) +
+      '<td>' + r[5] + '</td><td>' + r[6] + '</td><td>' + r[7] + '</td></tr>';
+  }, function (r) { return bad(r[2]) || bad(r[3]) || bad(r[4]); });
+  document.getElementById('doarBad').addEventListener('change', function () {
+    reg.only(this.checked);
   });
 })();
 """
+
+# bara de paginare de sub fiecare tabel (id = <id tabel>-nav)
+NAV = """<div class="pager" id="{id}-nav">
+  <button class="first" title="prima pagină">«</button>
+  <button class="prev" title="pagina anterioară">‹</button>
+  <span class="info"></span>
+  <button class="next" title="pagina următoare">›</button>
+  <button class="last" title="ultima pagină">»</button>
+  <label class="note">rânduri pe pagină
+    <select><option>25</option><option selected>50</option><option>100</option><option>250</option></select>
+  </label>
+</div>"""
+
+
+def js_data(name, rows):
+    """`const NAME = [...]` sigur de pus într-un <script>."""
+    return (f"const {name} = "
+            + json.dumps(rows, ensure_ascii=False, separators=(",", ":"))
+              .replace("</", "<\\/")
+            + ";")
 
 
 def load_rows(globs):
@@ -304,42 +372,23 @@ def build_site_page(key, rows):
                f'stroke="var(--axis)" stroke-width="1"/>')
     svg.append("</svg>")
 
-    viol_rows = "\n".join(
-        f"<tr><td data-v='{ts.timestamp()}'>{ts:%d.%m.%Y %H:%M:%S}</td><td>{name}</td>"
-        f"<td class='bad' data-v='{v}'>{fnum(v)} V</td><td data-v='{a}'>{fnum(a,3)} A</td>"
-        f"<td data-v='{watt}'>{watt:.0f} W</td>"
-        f"<td>{'sub −15% (absolută!)' if v < V_ABS_LO else ('sub −10%' if v < V_LO else 'peste +10%')}</td></tr>"
-        for ts, name, v, a, watt in violations)
+    # tabelele ca date JSON (randate pe pagini în browser), cele mai recente primele
+    viol_data = [
+        [int(ts.timestamp()), f"{ts:%d.%m.%Y %H:%M:%S}", name, v, a, watt,
+         "sub −15% (absolută!)" if v < V_ABS_LO
+         else ("sub −10%" if v < V_LO else "peste +10%")]
+        for ts, name, v, a, watt in reversed(violations)]
 
-    # registru: un rând per citire păstrată, cu toate fazele
-    def cell(r, i):
-        try:
-            v = float(r[i])
-        except (ValueError, IndexError):
-            return "<td></td>", False
-        bad = not (V_LO <= v <= V_HI)
-        cls = " class='bad'" if bad else ""
-        return f"<td{cls} data-v='{v}'>{fnum(v)}</td>", bad
-
-    full_rows = []
-    for ts, r in shown:
-        cells, any_bad = [], False
-        for _, idx in PHASES:
-            c, bad = cell(r, idx)
-            cells.append(c)
-            any_bad = any_bad or bad
+    reg_data = []
+    for ts, r in reversed(shown):
         try:
             amps = " / ".join(fnum(float(r[i + 1]), 2) for _, i in PHASES)
             watts = " / ".join(f"{float(r[i + 2]):.0f}" for _, i in PHASES)
         except (ValueError, IndexError):
             amps = watts = ""
-        idx_kwh = r[10] if len(r) > 10 else ""
-        full_rows.append(
-            f"<tr data-bad='{1 if any_bad else 0}'>"
-            f"<td data-v='{ts.timestamp()}'>{ts:%d.%m.%Y %H:%M:%S}</td>"
-            f"{''.join(cells)}<td>{amps}</td><td>{watts}</td>"
-            f"<td>{idx_kwh}</td></tr>")
-    full_rows = "\n".join(full_rows)
+        reg_data.append([int(ts.timestamp()), f"{ts:%d.%m.%Y %H:%M:%S}",
+                         *phase_voltages(r), amps, watts,
+                         r[10] if len(r) > 10 else ""])
 
     page = f"""<!doctype html>
 <html lang="ro">
@@ -373,15 +422,15 @@ limitelor. Fiecare punct are detalii la hover. Grafic densitate: max un punct la
 
 <div class="card">
 <h2 style="font-size:18px;margin:0 0 10px">Măsurători în afara limitelor</h2>
-<table class="sortable">
-<thead><tr><th data-s>Data / ora</th><th data-s>Faza</th><th data-s>Tensiune</th>
-<th data-s>Curent</th><th data-s>Putere</th><th>Încadrare</th></tr></thead>
-<tbody>
-{viol_rows}
-</tbody>
+<table id="incalcari">
+<thead><tr><th data-s data-k="0">Data / ora</th><th data-s data-k="2">Faza</th>
+<th data-s data-k="3">Tensiune</th><th data-s data-k="4">Curent</th>
+<th data-s data-k="5">Putere</th><th>Încadrare</th></tr></thead>
+<tbody></tbody>
 </table>
-<p class="note">Toate încălcările apar integral, cu timestamp exact.
-Click pe capetele de coloană pentru sortare.</p>
+{NAV.format(id="incalcari")}
+<p class="note">Toate încălcările apar integral, cu timestamp exact, cele mai recente
+primele. Click pe capetele de coloană pentru sortare.</p>
 </div>
 
 <div class="card">
@@ -389,22 +438,24 @@ Click pe capetele de coloană pentru sortare.</p>
 <label class="note" style="display:block;margin-bottom:8px">
   <input type="checkbox" id="doarBad"> doar măsurătorile în afara limitelor
 </label>
-<table id="registru" class="sortable">
+<table id="registru">
 <thead><tr>
-  <th data-s>Data / ora</th><th data-s>L1 [V]</th><th data-s>L2 [V]</th>
-  <th data-s>L3 [V]</th><th>Curenți L1/L2/L3 [A]</th>
-  <th>Puteri L1/L2/L3 [W]</th><th>Index [kWh]</th>
+  <th data-s data-k="0">Data / ora</th><th data-s data-k="2">L1 [V]</th>
+  <th data-s data-k="3">L2 [V]</th><th data-s data-k="4">L3 [V]</th>
+  <th>Curenți L1/L2/L3 [A]</th><th>Puteri L1/L2/L3 [W]</th><th>Index [kWh]</th>
 </tr></thead>
-<tbody>
-{full_rows}
-</tbody>
+<tbody></tbody>
 </table>
-<p class="note">Afișate {len(shown)} din {len(rows)} rânduri: cel mult o citire la
-10 minute, plus toate valorile în afara limitelor. Click pe capetele de coloană
-pentru sortare.</p>
+{NAV.format(id="registru")}
+<p class="note">{len(shown)} din {len(rows)} rânduri: cel mult o citire la
+10 minute, plus toate valorile în afara limitelor; cele mai recente primele.
+Click pe capetele de coloană pentru sortare.</p>
 </div>
 
-<script>{JS}</script>
+<script>
+{js_data("DATA_VIOL", viol_data)}
+{js_data("DATA_REG", reg_data)}
+{JS}</script>
 
 <p class="note">Metodologie: {cfg["method"]}; măsurători indicative conform
 art. 28 — determinarea oficială prin monitorizarea operatorului de distribuție.
