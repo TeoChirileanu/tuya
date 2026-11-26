@@ -23,6 +23,11 @@ CLOUD = os.path.join(g.ROOT, "data", "cloud")
 OUT = os.path.join(g.DOCS, "chiril", "centrala", "index.html")
 ITER = 250_000
 LOAD_KW = 8.0          # peste asta: casa trage din plin (centrala încălzește)
+EL_KW = 8.5            # o rezistență a centralei, putere nominală la 230 V (măsurat)
+EL_MIN = 5.0           # kW nominal pe fază peste care rezistența e considerată pornită
+# P1 = rezistența de pe L3, P2 = L2+L3, P3 = L1+L2+L3 (observat din contor)
+MODE_RO = {"eco": "eco", "comfortable": "confort"}
+TR_OP = {0: 0, 1: 0.07, 2: 0.14, 3: 0.24}
 PH = ("L1", "L2", "L3")
 COL = {"L1": "var(--s1)", "L2": "var(--s2)", "L3": "var(--s3)", "T": "var(--crit)"}
 
@@ -88,9 +93,16 @@ def build():
     for s in S:
         ph = [s["phase_a"], s["phase_b"], s["phase_c"]]
         kw = sum(p[2] for p in ph) / 1000
+        # rezistive: conductanța A/V nu depinde de tensiune -> putere nominală la 230 V
+        pn = [(a / v * 230 * 230 / 1000) if v else 0 for v, a, _ in ph]
+        el = [x >= EL_MIN for x in pn]
+        # putere centrală: rezistența la tensiunea reală, dar nu peste ce măsoară faza
+        ckw = sum(min(ph[i][2] / 1000, EL_KW * (ph[i][0] / 230) ** 2)
+                  for i in range(3) if el[i])
         rows.append({"t": s["t"], "V": [p[0] for p in ph], "A": [p[1] for p in ph],
                      "kw": kw, "on": sw_at(s["t"]), "T": tc_at(s["t"]),
-                     "mode": mode_at(s["t"])})
+                     "mode": MODE_RO.get(mode_at(s["t"]), mode_at(s["t"])),
+                     "tr": sum(el), "ckw": ckw})
     t0, t1 = rows[0]["t"], rows[-1]["t"]
 
     # ---- statistici ----
@@ -106,18 +118,19 @@ def build():
     def x(t): return ML + (t - t0) / max(1, t1 - t0) * (W - ML - MR)
     svg = [f'<svg viewBox="0 0 {W} 560" width="100%" role="img" '
            'aria-label="Tensiuni pe faze, putere totală și centrala">']
-    # benzi centrala pornită
-    on_iv, cur = [], None
-    for t, v in sw_pts + [(t1, None)]:
-        if v and cur is None:
-            cur = max(t, t0)
-        elif not v and cur is not None:
-            if t > t0:
-                on_iv.append((cur, min(t, t1)))
-            cur = None
-    for a, b in on_iv:
-        svg.append(f'<rect x="{x(a):.1f}" y="10" width="{max(1, x(b) - x(a)):.1f}" height="510" '
-                   'fill="var(--s2)" opacity="0.07"/>')
+    # benzi: treapta activă a centralei (fiecare citire ține până la următoarea)
+    for r, nx in zip(rows, rows[1:]):
+        if r["tr"]:
+            svg.append(f'<rect x="{x(r["t"]):.1f}" y="10" width="{max(1, x(nx["t"]) - x(r["t"])):.1f}" '
+                       f'height="510" fill="var(--s2)" opacity="{TR_OP[r["tr"]]}">'
+                       f'<title>P{r["tr"]} · {r["mode"] or ""}</title></rect>')
+    # etichete treaptă deasupra panoului de putere (doar la schimbare)
+    prev, last_x = None, -99
+    for r in rows:
+        if r["tr"] != prev and r["tr"] and x(r["t"]) - last_x >= 22:
+            last_x = x(r["t"])
+            svg.append(f'<text class="tick" x="{x(r["t"]) + 2:.1f}" y="328" fill="var(--s2)">P{r["tr"]}</text>')
+        prev = r["tr"]
     # panou V: y 10..290, 130..280 V
     def yv(v): return 10 + (280 - min(max(v, 130), 280)) / 150 * 280
     for v in range(140, 281, 20):
@@ -143,7 +156,7 @@ def build():
     tpts = " ".join(f"{x(t):.1f},{yt(c):.1f}" for t, c in tc_pts if t0 <= t <= t1)
     svg.append(f'<polyline points="{tpts}" fill="none" stroke="{COL["T"]}" stroke-width="1.2"/>')
     svg.append(f'<text class="tick" x="{ML}" y="314">putere totală casă [kW] (albastru) · '
-               'temperatură apă centrală [°C] (roșu) · fundal portocaliu = centrala pornită</text>')
+               'temperatură apă centrală [°C] (roșu) · fundal portocaliu = treapta centralei (mai închis = mai multe rezistențe)</text>')
     ticks, stepn = ticks_time(t0, t1, W)
     fmt = "%H:%M" if stepn < 24 else "%d.%m"
     for t, d in ticks:
@@ -195,8 +208,25 @@ def build():
         d = datetime.fromtimestamp(r["t"] / 1000)
         trs.append(f"<tr><td>{d:%d.%m.%Y %H:%M}</td>{''.join(vtd(v) for v in r['V'])}"
                    f"<td>{' / '.join(g.fnum(a, 1) for a in r['A'])}</td><td>{f1(r['kw'])}</td>"
-                   f"<td>{'pornită' if r['on'] else 'oprită'}{' · ' + html.escape(r['mode']) if r['mode'] else ''}</td>"
+                   f"<td>{('P' + str(r['tr'])) if r['tr'] else ('oprită' if not r['on'] else '—')}</td>"
+                   f"<td>{html.escape(r['mode'] or '')}</td><td>{f1(r['ckw']) if r['tr'] else ''}</td>"
                    f"<td>{r['T'] if r['T'] is not None else ''}</td></tr>")
+
+    grp = {}
+    for r in rows:
+        grp.setdefault((r["tr"], r["mode"] or "—"), []).append(r)
+    gtr = []
+    for (tr, md), rs in sorted(grp.items(), key=lambda kv: (kv[0][0], kv[0][1])):
+        allv = [v for r in rs for v in r["V"]]
+        sub = sum(1 for v in allv if v < g.V_ABS_LO)
+        gtr.append(f"<tr><td>{'P' + str(tr) if tr else 'fără rezistențe'}</td><td>{html.escape(md)}</td>"
+                   f"<td>{len(rs)}</td>"
+                   + "".join(vtd(mean([r['V'][i] for r in rs])) for i in range(3))
+                   + f"<td class='{'bad' if min(allv) < g.V_ABS_LO else ''}'>{f1(min(allv))}</td>"
+                   f"<td class='{'bad' if max(allv) > g.V_HI else ''}'>{f1(max(allv))}</td>"
+                   f"<td>{f1(mean([r['kw'] for r in rs]))}</td>"
+                   f"<td>{f1(mean([r['ckw'] for r in rs])) if tr else ''}</td>"
+                   f"<td>{100 * sub / len(allv):.0f}%</td></tr>")
 
     def dt(t): return datetime.fromtimestamp(t / 1000)
     tiles = f"""<div class="tiles">
@@ -216,7 +246,19 @@ def build():
 {''.join(svg)}
 <p class="note">Sus: tensiunile pe faze (banda verde = 207–253 V, linia punctată = 195,5 V
 minim absolut). Jos: puterea totală trasă de casă (contor) și temperatura apei din
-centrală. Fundalul portocaliu marchează perioadele cu centrala pornită.</p>
+centrală. Fundalul portocaliu arată treapta centralei: P1 deschis, P2 mediu, P3 închis.</p>
+</div>
+<div class="card">
+<h2 style="font-size:18px;margin:0 0 10px">Pe trepte de putere și mod</h2>
+<table><thead><tr><th>Treaptă</th><th>Mod</th><th>Citiri</th><th>L1 medie</th><th>L2 medie</th>
+<th>L3 medie</th><th>Minim</th><th>Maxim</th><th>Casă [kW]</th><th>Centrală [kW]</th>
+<th>Valori &lt; 195,5 V</th></tr></thead>
+<tbody>{''.join(gtr)}</tbody></table>
+<p class="note">Treapta e dedusă din contor: fiecare rezistență a centralei (~{g.fnum(EL_KW)} kW la
+230 V) apare pe câte o fază — P1 = L3, P2 = L2+L3, P3 = L1+L2+L3. Puterea centralei e
+estimată la tensiunea reală: o rezistență dă doar P·(U/230)², deci la 160 V scoate ~48%
+din putere. Treapta maximă setată în centrală (P1–P3) nu se păstrează în istoricul cloud
+(acum: P3); modul eco/confort da.</p>
 </div>
 <div class="card">
 <h2 style="font-size:18px;margin:0 0 10px">Tensiunea în funcție de consum</h2>
@@ -229,7 +271,7 @@ indică impedanță mare a rețelei / a nulului.</p>
 <div class="card">
 <h2 style="font-size:18px;margin:0 0 10px">Citiri (cele mai recente primele)</h2>
 <table><thead><tr><th>Data / ora</th><th>L1 [V]</th><th>L2 [V]</th><th>L3 [V]</th>
-<th>Curenți [A]</th><th>Casă [kW]</th><th>Centrala</th><th>Apă [°C]</th></tr></thead>
+<th>Curenți [A]</th><th>Casă [kW]</th><th>Treaptă</th><th>Mod</th><th>Centrală [kW]</th><th>Apă [°C]</th></tr></thead>
 <tbody>{''.join(trs)}</tbody></table>
 </div>"""
     sub = (f"Contor trifazat + centrala electrică, {dt(t0):%d.%m.%Y %H:%M} – {dt(t1):%d.%m.%Y %H:%M} "
