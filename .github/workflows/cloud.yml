@@ -1,0 +1,82 @@
+name: cloud
+
+# Din oră în oră: descarcă evenimentele noi din Tuya Cloud (doar citire) și,
+# la fiecare 3 ore (sau la rulare manuală), regenerează pagina criptată a
+# centralei și o publică. Datele brute NU intră în repo (e public): stau în
+# cache-ul Actions, reînnoit la fiecare rulare.
+
+on:
+  schedule:
+    - cron: "17 * * * *"
+  workflow_dispatch:
+    inputs:
+      publica:
+        description: "Regenerează și publică pagina"
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: cloud
+  cancel-in-progress: false
+
+jobs:
+  fetch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - run: pip install tinytuya cryptography
+
+      - name: Restaurează datele
+        uses: actions/cache/restore@v5
+        with:
+          path: data/cloud
+          key: tuya-cloud-${{ github.run_id }}
+          restore-keys: tuya-cloud-
+
+      - name: Configurare (din secrete)
+        env:
+          TUYA_CLOUD: ${{ secrets.TUYA_CLOUD }}
+          TUYA_DEVICES: ${{ secrets.TUYA_DEVICES }}
+          CENTRALA_PAROLA: ${{ secrets.CENTRALA_PAROLA }}
+        run: |
+          mkdir -p config data/cloud
+          printf '%s' "$TUYA_CLOUD" > config/tinytuya.json
+          printf '%s' "$TUYA_DEVICES" > config/devices.json
+          printf '%s' "$CENTRALA_PAROLA" > config/parola_centrala.txt
+
+      # 7 zile înapoi la prima rulare; plafon 60 pagini/sursă (cota + limita de
+      # rată). Ce nu încape rămâne în *.gaps.json pentru rularea următoare.
+      - name: Descarcă evenimentele
+        run: python src/istoric_cloud.py 7 60
+
+      - name: Salvează datele
+        if: always()
+        uses: actions/cache/save@v5
+        with:
+          path: data/cloud
+          key: tuya-cloud-${{ github.run_id }}
+
+      - name: Publică pagina (la 3 ore sau manual)
+        env:
+          MANUAL: ${{ github.event_name == 'workflow_dispatch' && inputs.publica }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          h=$(date -u +%H)
+          if [ "$MANUAL" != "true" ] && [ $((10#$h % 3)) -ne 0 ]; then echo "nu acum"; exit 0; fi
+          python src/gen_centrala.py
+          git add docs/chiril/centrala/index.html
+          if git diff --cached --quiet; then echo "nimic nou"; exit 0; fi
+          git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" commit -m "centrala: date actualizate din cloud"
+          git push
+          # push-ul cu GITHUB_TOKEN nu pornește pages.yml; îl pornim explicit
+          gh workflow run pages.yml --ref main
