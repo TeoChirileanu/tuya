@@ -27,6 +27,8 @@ jobs:
   fetch:
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    env:
+      TZ: Europe/Bucharest   # orele din pagină în ora României, nu UTC
     steps:
       - uses: actions/checkout@v7
 
